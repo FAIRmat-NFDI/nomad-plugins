@@ -163,6 +163,47 @@ def test_code_search_rejects_an_early_empty_page():
 
 
 @pytest.mark.parametrize(
+    ('pages', 'shortfall'),
+    [
+        ([(2, 1), (2, 0)], True),
+        ([(2, 1), (2, 1)], False),
+        ([(300, 100), (225, 100), (225, 28)], False),
+        ([(2, 1), (1, 0)], False),
+        ([(1000, 99)] * 10, True),
+    ],
+)
+def test_code_search_checks_short_pages_and_moving_totals(pages, shortfall):
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        page = int(request.url.params['page'])
+        total, count = pages[page - 1]
+        return httpx.Response(
+            200,
+            json={
+                'total_count': total,
+                'incomplete_results': False,
+                'items': [_search_item(page * 100 + index) for index in range(count)],
+            },
+        )
+
+    async def run_search():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            async with GitHubClient('secret', client=http) as client:
+                return await client.search_code('short-page-query')
+
+    if shortfall:
+        with pytest.raises(GitHubSearchIncompleteError, match='short-page-query'):
+            asyncio.run(run_search())
+    else:
+        result = asyncio.run(run_search())
+        assert result.diagnostics.total_count == pages[-1][0]
+        assert result.diagnostics.fetched_count == sum(count for _, count in pages)
+    assert len(requests) == len(pages)
+
+
+@pytest.mark.parametrize(
     ('total_count', 'incomplete_results', 'message'),
     [
         (1, True, 'incomplete_results=true'),

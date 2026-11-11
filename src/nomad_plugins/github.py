@@ -180,9 +180,11 @@ class GitHubClient:
         incomplete_results = False
         result_limit_reached = False
         expected_count = 0
-        exhausted_early = False
+        max_pages = math.ceil(GITHUB_CODE_SEARCH_LIMIT / per_page)
 
-        while page_count == 0 or len(items) < expected_count:
+        while page_count < max_pages and (
+            page_count == 0 or len(items) < expected_count
+        ):
             page_count += 1
             await self._pace_code_search(request_delay_seconds)
             response = await self._request(
@@ -205,14 +207,7 @@ class GitHubClient:
             incomplete_results = incomplete_results or page.incomplete_results
             items.extend(page.items)
 
-            if not page.items and len(items) < expected_count:
-                exhausted_early = True
-
             if page.incomplete_results or result_limit_reached or not page.items:
-                break
-
-            expected_pages = math.ceil(expected_count / per_page)
-            if page_count >= expected_pages:
                 break
 
         diagnostics = GitHubSearchDiagnostics(
@@ -223,7 +218,7 @@ class GitHubClient:
             incomplete_results=incomplete_results,
             result_limit_reached=result_limit_reached,
         )
-        if incomplete_results or result_limit_reached or exhausted_early:
+        if incomplete_results or result_limit_reached or len(items) < expected_count:
             raise GitHubSearchIncompleteError(diagnostics)
 
         return GitHubSearchResult(items=items, diagnostics=diagnostics)

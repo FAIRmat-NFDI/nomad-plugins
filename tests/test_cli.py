@@ -1,6 +1,7 @@
 import json
 from unittest.mock import AsyncMock, patch
 
+import pytest
 from click.testing import CliRunner
 
 from nomad_plugins.catalogue import CatalogueSnapshot
@@ -196,14 +197,20 @@ def test_crawl_preserves_existing_output_for_serialization_error(tmp_path):
     assert list(tmp_path.glob('*.tmp')) == []
 
 
-def test_incomplete_search_fails_without_writing_output(tmp_path):
+@pytest.mark.parametrize('existing_output', [False, True])
+@pytest.mark.parametrize('incomplete_results', [False, True])
+def test_incomplete_search_preserves_output(
+    tmp_path, existing_output, incomplete_results
+):
     output = tmp_path / 'plugins.json'
+    if existing_output:
+        output.write_text('existing output', encoding='utf-8')
     diagnostics = GitHubSearchDiagnostics(
         query='query',
         total_count=10,
         fetched_count=1,
         page_count=1,
-        incomplete_results=True,
+        incomplete_results=incomplete_results,
         result_limit_reached=False,
     )
 
@@ -225,7 +232,11 @@ def test_incomplete_search_fails_without_writing_output(tmp_path):
     assert result.exit_code != 0
     assert 'GitHub code search is incomplete' in result.output
     assert "query 'query'" in result.output
-    assert not output.exists()
+    if existing_output:
+        assert output.read_text(encoding='utf-8') == 'existing output'
+    else:
+        assert not output.exists()
+    assert list(tmp_path.glob('.*.tmp')) == []
 
 
 def test_queries_prints_packaged_configuration_without_credentials():

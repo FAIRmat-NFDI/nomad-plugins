@@ -1,6 +1,13 @@
 name: install-and-test-workflow
 
-on: [push]
+on:
+  push:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   install-and-test:

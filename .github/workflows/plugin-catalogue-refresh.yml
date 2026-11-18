@@ -24,6 +24,10 @@ jobs:
           python-version: '3.12'
       - name: Install catalogue generator
         run: uv sync
+      - name: Preserve reference snapshot
+        run: |
+          mkdir -p outputs/catalogue-refresh
+          cp plugin-catalogue.json outputs/catalogue-refresh/reference.json
       - name: Crawl once
         env:
           GITHUB_TOKEN: ${{ secrets.PLUGIN_CATALOGUE_GITHUB_TOKEN }}
@@ -32,14 +36,31 @@ jobs:
             echo '::error::Set the PLUGIN_CATALOGUE_GITHUB_TOKEN repository secret.'
             exit 1
           fi
-          uv run plugin-catalogue crawl --output plugin-catalogue.json
+          uv run plugin-catalogue crawl --audit-searches \
+            --output outputs/catalogue-refresh/plugin-catalogue.json \
+            2>&1 | tee outputs/catalogue-refresh/crawl.log
       - name: Validate the generated snapshot
-        run: uv run plugin-catalogue validate --input plugin-catalogue.json
+        run: uv run plugin-catalogue validate --input outputs/catalogue-refresh/plugin-catalogue.json
+      - name: Compare candidate with the checked-out baseline
+        env:
+          BASELINE_COMMIT: ${{ github.sha }}
+        run: |
+          uv run plugin-catalogue review \
+            --input outputs/catalogue-refresh/plugin-catalogue.json \
+            --reference outputs/catalogue-refresh/reference.json \
+            --baseline-commit "$BASELINE_COMMIT" \
+            --output outputs/catalogue-refresh/report.md \
+            --csv-output outputs/catalogue-refresh/report.csv
+          sed '/^## /,$d' outputs/catalogue-refresh/report.md >> "$GITHUB_STEP_SUMMARY"
       - name: Upload validated catalogue artifact
         uses: actions/upload-artifact@v4
         with:
           name: plugin-catalogue
-          path: plugin-catalogue.json
+          path: |
+            outputs/catalogue-refresh/plugin-catalogue.json
+            outputs/catalogue-refresh/crawl.log
+            outputs/catalogue-refresh/report.md
+            outputs/catalogue-refresh/report.csv
           if-no-files-found: error
 
   update-catalogue-pr:
@@ -54,11 +75,41 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: main
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.12'
+      - name: Install current generator
+        run: uv sync
       - name: Download validated catalogue artifact
         uses: actions/download-artifact@v4
         with:
           name: plugin-catalogue
-          path: .
+          path: outputs/catalogue-refresh
+      - name: Validate and compare against current main
+        run: |
+          uv run plugin-catalogue validate --input outputs/catalogue-refresh/plugin-catalogue.json
+          uv run plugin-catalogue review \
+            --input outputs/catalogue-refresh/plugin-catalogue.json \
+            --reference plugin-catalogue.json \
+            --baseline-commit "$(git rev-parse HEAD)" \
+            --output outputs/catalogue-refresh/report.md \
+            --csv-output outputs/catalogue-refresh/report.csv
+          cp outputs/catalogue-refresh/plugin-catalogue.json plugin-catalogue.json
+      - name: Save update PR comparison
+        uses: actions/upload-artifact@v4
+        with:
+          name: plugin-catalogue-pr-review
+          path: |
+            outputs/catalogue-refresh/report.md
+            outputs/catalogue-refresh/report.csv
+          if-no-files-found: error
+      - name: Prepare PR summary
+        run: |
+          {
+            sed '/^## /,$d' outputs/catalogue-refresh/report.md
+            printf '\nDownload `plugin-catalogue-pr-review` for the detailed Markdown report and complete CSV comparison from [this workflow run](%s/%s/actions/runs/%s).\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+            printf '\nApprove the pending CI workflows on this PR. CI validates the merge result and publishes a comparison against the recorded PR base. If the base advances, run a new refresh or update the PR branch to trigger fresh checks before merging. Rerunning an old workflow does not update its event commit.\n'
+          } > outputs/catalogue-refresh/pr-body.md
       - name: Open or update catalogue-only pull request
         uses: peter-evans/create-pull-request@v8
         with:
@@ -67,7 +118,4 @@ jobs:
           add-paths: plugin-catalogue.json
           commit-message: Update plugin catalogue snapshot
           title: Update plugin catalogue snapshot
-          body: |
-            Updates `plugin-catalogue.json` from the monthly or manually triggered
-            catalogue crawl. The snapshot was validated against the current
-            Pydantic model and committed JSON Schema before this PR was opened.
+          body-path: outputs/catalogue-refresh/pr-body.md

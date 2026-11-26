@@ -43,6 +43,11 @@ uv run ruff check .
 uv run pytest
 ```
 
+If changing activity retrieval, also run the bounded live check with
+`GITHUB_TOKEN` set: `uv run python scripts/check_repository_activity.py`.
+Resolve authentication, HTTP, GraphQL, or malformed-response failures before
+a full crawl. Do not record credentials in reports.
+
 Generate a candidate without replacing the committed baseline:
 
 ```sh
@@ -77,7 +82,10 @@ Report generation does not contact GitHub or modify either snapshot.
 
 Material changes cover identity, source metadata, classification, capabilities,
 links, warnings, visibility, and archive/fork status. Stars, last-push times,
-activity, and deployment flags are shown separately as telemetry.
+activity, and deployment flags are shown separately as telemetry. For a full
+activity crawl, also check coverage and consistency across projects sharing
+one repository; optional historical fields mean schema validation alone does
+not require activity on every record.
 
 Verify suspected moves through redirects or repository IDs. Matching names or
 commit counts are not sufficient; a public 404 does not distinguish deletion

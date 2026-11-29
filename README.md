@@ -64,7 +64,13 @@ for repository-search limits and exclusion reporting.
 
 The crawler reads `GITHUB_TOKEN` or prompts for it with hidden input.
 
+## Maintaining the catalogue
+
+See the [maintainer guide](MAINTAINERS.md) for development, configuration,
+schema changes, baseline updates, and refresh-workflow troubleshooting.
+
 ## Main contributors
+
 | Name | E-mail     |
 |------|------------|
 | Hampus Näsström | [hampus.naesstroem@physik.hu-berlin.de](mailto:hampus.naesstroem@physik.hu-berlin.de)

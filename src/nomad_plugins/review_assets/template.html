@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NOMAD catalogue change report</title>
+  <style>__REVIEW_STYLE__</style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Catalogue change report</h1>
+      <p id="provenance" class="muted"></p>
+      <p class="notice">Read-only evidence for GitHub PR review. This page does not
+        approve projects or change the catalogue. Links open live sources;
+        the embedded snapshots do not update automatically.</p>
+    </header>
+    <noscript>Enable JavaScript to inspect the embedded records. No account or network connection is required.</noscript>
+    <div id="summary" class="summary" aria-label="Comparison counts"></div>
+    <section aria-label="Filter records" class="filters">
+      <label class="search">Search records<input id="search" type="search" placeholder="Name, owner, ID, metadata, or warning"></label>
+      <label>Change<select id="change-filter"><option value="">All changes</option></select></label>
+      <label>Group<select id="group-filter"><option value="">All groups</option></select></label>
+      <label>Visibility<select id="visibility-filter"><option value="">All records</option><option>Visible</option><option>Hidden</option><option>Absent</option></select></label>
+      <label>Project kind<select id="kind-filter"><option value="">All kinds</option></select></label>
+    </section>
+    <div class="table-tools">
+      <label><input id="attention" type="checkbox"> Material changes, additions, absences, or audit flags only</label>
+      <button id="reset" type="button">Show all records</button>
+      <span id="record-count" role="status"></span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th scope="col">Project and sources</th><th scope="col">Handling</th><th scope="col">Comparison</th><th scope="col">Audit context</th></tr></thead>
+        <tbody id="records"></tbody>
+      </table>
+    </div>
+    <div class="pagination">
+      <button id="previous" type="button">Previous</button><span id="page-count"></span><button id="next" type="button">Next</button>
+    </div>
+    <details class="panel">
+      <summary>Groups and actions after a finding</summary>
+      <div id="group-guide"></div>
+      <p>Hidden records remain in the JSON. Archived repositories and forks are
+        hidden; project classification also determines visibility. Excluded
+        candidates are listed in crawl diagnostics rather than this snapshot.</p>
+      <p>Record findings in the update PR. Use a manual seed for a missing valid
+        project, an explicit exclusion for an unwanted candidate, URL suppression
+        for a bad link, or a tested policy fix for incorrect classification.
+        A seed does not force visibility. Regenerate after corrections.</p>
+      <p>Activity and deployment changes are telemetry, not a quality score or
+        an approval decision. Deployment flags match installed package names,
+        not verified GitHub repository identities. All comparisons and
+        classifications are rule-based; no AI is required.</p>
+    </details>
+  </main>
+  <dialog id="detail" aria-labelledby="detail-title">
+    <header class="dialog-head"><h2 id="detail-title"></h2><button id="close" type="button">Close</button></header>
+    <div id="detail-body"></div>
+  </dialog>
+  <script type="application/json" id="review-data">__REVIEW_DATA__</script>
+  <script>__REVIEW_CORE__</script>
+  <script>__REVIEW_UI__</script>
+</body>
+</html>

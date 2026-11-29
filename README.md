@@ -27,6 +27,9 @@ reports with source links and before/after records. Review and approve updates
 in GitHub. See
 [reviewing catalogue updates](docs/catalogue_review.md).
 
+An optional offline HTML view adds filters and side-by-side record details;
+see [the browser view](docs/catalogue_review.md#optional-browser-view).
+
 ### Running the crawler
 
 Install the package with e.g. pip:

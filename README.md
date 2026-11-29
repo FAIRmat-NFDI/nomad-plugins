@@ -22,6 +22,11 @@ repository searches. Owner membership is a discovery hint, not an endorsement.
 Reviewed curation adds official software/templates and optional manual project
 seeds; live NOMAD deployment and PyPI checks enrich the exported records.
 
+For catalogue auditing, `plugin-catalogue review` generates Markdown and CSV
+reports with source links and before/after records. Review and approve updates
+in GitHub. See
+[reviewing catalogue updates](docs/catalogue_review.md).
+
 ### Running the crawler
 
 Install the package with e.g. pip:
@@ -39,7 +44,7 @@ plugin-catalogue queries
 Run the crawler export:
 
 ```
-plugin-catalogue crawl --github-token <token> --output plugins.json
+plugin-catalogue crawl --output plugins.json
 ```
 
 Validate a generated snapshot against the current model and committed JSON
@@ -56,6 +61,8 @@ overlaps, and final exported project kinds without changing the JSON output.
 
 See the [configuration and diagnostics guide](docs/how_to/use_this_plugin.md)
 for repository-search limits and exclusion reporting.
+
+The crawler reads `GITHUB_TOKEN` or prompts for it with hidden input.
 
 ## Main contributors
 | Name | E-mail     |

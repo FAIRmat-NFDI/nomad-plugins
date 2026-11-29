@@ -12,6 +12,15 @@ from nomad_plugins.catalogue import (
 )
 from nomad_plugins.config import load_catalogue_config
 from nomad_plugins.crawler import Plugin, SearchCandidateAudit, find_plugins
+from nomad_plugins.review import (
+    build_review_payload,
+    build_review_rows,
+    load_reference,
+    load_review_moves,
+    review_summary,
+    write_review_csv,
+    write_review_markdown,
+)
 
 
 @click.group()
@@ -166,6 +175,87 @@ def validate(input_path: Path, schema_path: Path) -> None:
         f'Validated catalogue snapshot with {len(snapshot.plugins)} record(s) '
         f'in {input_path}.'
     )
+
+
+@main.command('review')
+@click.option(
+    '--input',
+    'input_path',
+    required=True,
+    type=click.Path(path_type=Path, dir_okay=False, exists=True),
+    help='Current catalogue snapshot JSON.',
+)
+@click.option(
+    '--reference',
+    'reference_path',
+    type=click.Path(path_type=Path, dir_okay=False, exists=True),
+    help='Optional earlier catalogue JSON to compare by stable ID.',
+)
+@click.option(
+    '--baseline-commit',
+    help='Git commit containing the reference snapshot, recorded in the report.',
+)
+@click.option(
+    '--moves',
+    'moves_path',
+    type=click.Path(path_type=Path, dir_okay=False, exists=True),
+    help='Optional JSON of verified original-to-current ID moves.',
+)
+@click.option(
+    '--csv-output',
+    type=click.Path(path_type=Path, dir_okay=False),
+    help='Also write the complete comparison as CSV.',
+)
+@click.option(
+    '--output',
+    required=True,
+    type=click.Path(path_type=Path, dir_okay=False),
+    help='Report to write: .md or .csv.',
+)
+def review(  # noqa: PLR0913
+    *,
+    input_path: Path,
+    reference_path: Path | None,
+    baseline_commit: str | None,
+    moves_path: Path | None,
+    csv_output: Path | None,
+    output: Path,
+) -> None:
+    """Compare snapshots for GitHub review, including hidden and absent records."""
+    try:
+        if output.suffix.lower() not in {'.md', '.csv'}:
+            raise ValueError('Report output must be .md or .csv.')
+        if csv_output and csv_output.suffix.lower() != '.csv':
+            raise ValueError('--csv-output must be .csv.')
+        paths = [input_path, reference_path, moves_path]
+        outputs = [output, *([csv_output] if csv_output else [])]
+        resolved = [path.resolve() for path in outputs]
+        if len(set(resolved)) != len(resolved) or any(
+            path.resolve() in resolved for path in paths if path is not None
+        ):
+            raise ValueError(
+                'Report outputs must be distinct from each other and inputs.'
+            )
+        if baseline_commit and reference_path is None:
+            raise ValueError('--baseline-commit requires --reference.')
+        snapshot = validate_catalogue_file(input_path)
+        reference = load_reference(reference_path) if reference_path else None
+        moves = load_review_moves(moves_path)
+        rows = build_review_rows(snapshot, reference=reference, moves=moves)
+        payload = build_review_payload(
+            rows, snapshot, reference=reference, baseline_commit=baseline_commit
+        )
+        if output.suffix.lower() == '.md':
+            write_review_markdown(payload, output)
+        else:
+            write_review_csv(rows, output)
+        if csv_output:
+            write_review_csv(rows, csv_output)
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f'Wrote {len(rows)} review rows to {output}.')
+    for group, count in review_summary(rows).items():
+        click.echo(f'  {group}: {count}')
 
 
 if __name__ == '__main__':

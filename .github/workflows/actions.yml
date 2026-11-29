@@ -14,6 +14,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
     - name: Install uv and set the python version
       uses: astral-sh/setup-uv@v5
       with:
@@ -24,6 +26,35 @@ jobs:
     - name: Test with pytest
       run: |
         uv run --with coverage coverage run -m pytest -sv
+    - name: Validate catalogue
+      run: uv run plugin-catalogue validate --input plugin-catalogue.json
+    - name: Compare automated update against its PR base
+      if: github.event_name == 'pull_request' && github.head_ref == 'automated/plugin-catalogue'
+      env:
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        BASE_REF: ${{ github.base_ref }}
+      run: |
+        if [ "$(git rev-parse "refs/remotes/origin/$BASE_REF")" != "$BASE_SHA" ]; then
+          echo '::error::The PR base advanced. Run a new refresh or update the PR branch to obtain checks against the new base.'
+          exit 1
+        fi
+        mkdir -p outputs/catalogue-pr-review
+        git show "${BASE_SHA}:plugin-catalogue.json" > outputs/catalogue-pr-review/reference.json
+        uv run plugin-catalogue review --input plugin-catalogue.json \
+          --reference outputs/catalogue-pr-review/reference.json \
+          --baseline-commit "$BASE_SHA" \
+          --output outputs/catalogue-pr-review/report.md \
+          --csv-output outputs/catalogue-pr-review/report.csv
+        sed '/^## /,$d' outputs/catalogue-pr-review/report.md >> "$GITHUB_STEP_SUMMARY"
+    - name: Save PR comparison
+      if: github.event_name == 'pull_request' && github.head_ref == 'automated/plugin-catalogue'
+      uses: actions/upload-artifact@v4
+      with:
+        name: catalogue-pr-review
+        path: |
+          outputs/catalogue-pr-review/report.md
+          outputs/catalogue-pr-review/report.csv
+        if-no-files-found: error
     - name: Submit to coveralls
       continue-on-error: true
       env:

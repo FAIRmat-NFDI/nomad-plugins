@@ -21,6 +21,7 @@ from nomad_plugins.review import (
     write_review_csv,
     write_review_markdown,
 )
+from nomad_plugins.review_html import write_review_html
 
 
 @click.group()
@@ -223,10 +224,15 @@ def validate(input_path: Path, schema_path: Path) -> None:
     help='Also write the complete comparison as CSV.',
 )
 @click.option(
+    '--html-output',
+    type=click.Path(path_type=Path, dir_okay=False),
+    help='Also write an optional read-only HTML view of the comparison.',
+)
+@click.option(
     '--output',
     required=True,
     type=click.Path(path_type=Path, dir_okay=False),
-    help='Report to write: .md or .csv.',
+    help='Report to write: .md, .csv, or .html.',
 )
 def review(  # noqa: PLR0913
     *,
@@ -235,16 +241,19 @@ def review(  # noqa: PLR0913
     baseline_commit: str | None,
     moves_path: Path | None,
     csv_output: Path | None,
+    html_output: Path | None,
     output: Path,
 ) -> None:
     """Compare snapshots for GitHub review, including hidden and absent records."""
     try:
-        if output.suffix.lower() not in {'.md', '.csv'}:
-            raise ValueError('Report output must be .md or .csv.')
+        if output.suffix.lower() not in {'.md', '.csv', '.html', '.htm'}:
+            raise ValueError('Report output must be .md, .csv, or .html.')
         if csv_output and csv_output.suffix.lower() != '.csv':
             raise ValueError('--csv-output must be .csv.')
+        if html_output and html_output.suffix.lower() not in {'.html', '.htm'}:
+            raise ValueError('--html-output must be .html or .htm.')
         paths = [input_path, reference_path, moves_path]
-        outputs = [output, *([csv_output] if csv_output else [])]
+        outputs = [output, *[path for path in (csv_output, html_output) if path]]
         resolved = [path.resolve() for path in outputs]
         if len(set(resolved)) != len(resolved) or any(
             path.resolve() in resolved for path in paths if path is not None
@@ -263,10 +272,14 @@ def review(  # noqa: PLR0913
         )
         if output.suffix.lower() == '.md':
             write_review_markdown(payload, output)
+        elif output.suffix.lower() in {'.html', '.htm'}:
+            write_review_html(payload, output)
         else:
             write_review_csv(rows, output)
         if csv_output:
             write_review_csv(rows, csv_output)
+        if html_output:
+            write_review_html(payload, html_output)
     except Exception as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(f'Wrote {len(rows)} review rows to {output}.')

@@ -14,6 +14,12 @@ uv run plugin-catalogue validate --input plugin-catalogue.json
 
 Tests mock network calls.
 
+The optional browser view has Node.js tests, skipped locally if Node is absent:
+
+```sh
+node --test tests/review_core.test.cjs tests/review_ui.test.cjs
+```
+
 [CI](.github/workflows/actions.yml) runs pytest with coverage and Ruff on pushes,
 pull requests, and manual execution.
 
@@ -30,6 +36,7 @@ pull requests, and manual execution.
 | [config.py](src/nomad_plugins/config.py) | Configuration loading and validation. |
 | [cli.py](src/nomad_plugins/cli.py) | Command-line interface. |
 | [review.py](src/nomad_plugins/review.py) | Snapshot comparison and Markdown/CSV reports. |
+| [review_html.py](src/nomad_plugins/review_html.py), [review_assets/](src/nomad_plugins/review_assets) | Optional read-only HTML view of the same comparison. |
 
 ## Discovery and curation
 

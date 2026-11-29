@@ -50,7 +50,8 @@ jobs:
             --reference outputs/catalogue-refresh/reference.json \
             --baseline-commit "$BASELINE_COMMIT" \
             --output outputs/catalogue-refresh/report.md \
-            --csv-output outputs/catalogue-refresh/report.csv
+            --csv-output outputs/catalogue-refresh/report.csv \
+            --html-output outputs/catalogue-refresh/index.html
           sed '/^## /,$d' outputs/catalogue-refresh/report.md >> "$GITHUB_STEP_SUMMARY"
       - name: Upload validated catalogue artifact
         uses: actions/upload-artifact@v4
@@ -61,6 +62,7 @@ jobs:
             outputs/catalogue-refresh/crawl.log
             outputs/catalogue-refresh/report.md
             outputs/catalogue-refresh/report.csv
+            outputs/catalogue-refresh/index.html
           if-no-files-found: error
 
   update-catalogue-pr:
@@ -93,7 +95,8 @@ jobs:
             --reference plugin-catalogue.json \
             --baseline-commit "$(git rev-parse HEAD)" \
             --output outputs/catalogue-refresh/report.md \
-            --csv-output outputs/catalogue-refresh/report.csv
+            --csv-output outputs/catalogue-refresh/report.csv \
+            --html-output outputs/catalogue-refresh/index.html
           cp outputs/catalogue-refresh/plugin-catalogue.json plugin-catalogue.json
       - name: Save update PR comparison
         uses: actions/upload-artifact@v4
@@ -102,12 +105,13 @@ jobs:
           path: |
             outputs/catalogue-refresh/report.md
             outputs/catalogue-refresh/report.csv
+            outputs/catalogue-refresh/index.html
           if-no-files-found: error
       - name: Prepare PR summary
         run: |
           {
             sed '/^## /,$d' outputs/catalogue-refresh/report.md
-            printf '\nDownload `plugin-catalogue-pr-review` for the detailed Markdown report and complete CSV comparison from [this workflow run](%s/%s/actions/runs/%s).\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+            printf '\nDownload `plugin-catalogue-pr-review` for the Markdown/CSV reports and optional offline HTML view from [this workflow run](%s/%s/actions/runs/%s).\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
             printf '\nApprove the pending CI workflows on this PR. CI validates the merge result and publishes a comparison against the recorded PR base. If the base advances, run a new refresh or update the PR branch to trigger fresh checks before merging. Rerunning an old workflow does not update its event commit.\n'
           } > outputs/catalogue-refresh/pr-body.md
       - name: Open or update catalogue-only pull request

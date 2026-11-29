@@ -13,6 +13,8 @@ summarizes additions, absences, material changes, and telemetry-only updates.
 Download `plugin-catalogue-pr-review` from the linked Actions run for the full
 Markdown report and complete CSV comparison. The crawl run's `plugin-catalogue`
 artifact also contains the validated candidate and per-query diagnostics.
+The review artifacts also offer an optional offline `index.html` view; the
+Markdown/CSV reports are sufficient to review the update without using it.
 
 Approve the pending CI workflows using **Approve workflows to run** in the PR.
 CI validates the merge result and publishes a `catalogue-pr-review` artifact
@@ -103,6 +105,30 @@ After accounting for material differences, copy the candidate unchanged into
 `plugin-catalogue.json`, validate again, and propose the update in GitHub.
 Describe the run, checks, search limitations, explained absences/moves, and
 remaining uncertainty in the PR. Do not hand-edit generated records.
+
+## Optional browser view
+
+Add `--html-output` to generate an offline inspection page alongside the
+Markdown/CSV reports:
+
+```sh
+uv run plugin-catalogue review \
+  --input outputs/catalogue-review-local/candidate.json \
+  --reference plugin-catalogue.json \
+  --baseline-commit "$(git rev-parse HEAD)" \
+  --output outputs/catalogue-review-local/report.md \
+  --csv-output outputs/catalogue-review-local/report.csv \
+  --html-output outputs/catalogue-review-local/index.html
+```
+
+Open `index.html` locally. No server, account, or network connection is needed
+to inspect its embedded data. Search and filter by change, group, visibility,
+or project kind; click a project name for before/after records and source links.
+**Show all records** includes hidden and unchanged records. Links open live
+pages, but the embedded snapshots do not update automatically.
+
+This view is optional and read-only: no verdicts, approval state, or curation
+changes are stored in the browser. Record findings and approval in GitHub.
 
 ## Actions after a finding
 

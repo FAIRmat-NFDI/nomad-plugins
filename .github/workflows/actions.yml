@@ -16,6 +16,9 @@ jobs:
     - uses: actions/checkout@v4
       with:
         fetch-depth: 0
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '22'
     - name: Install uv and set the python version
       uses: astral-sh/setup-uv@v5
       with:
@@ -44,7 +47,8 @@ jobs:
           --reference outputs/catalogue-pr-review/reference.json \
           --baseline-commit "$BASE_SHA" \
           --output outputs/catalogue-pr-review/report.md \
-          --csv-output outputs/catalogue-pr-review/report.csv
+          --csv-output outputs/catalogue-pr-review/report.csv \
+          --html-output outputs/catalogue-pr-review/index.html
         sed '/^## /,$d' outputs/catalogue-pr-review/report.md >> "$GITHUB_STEP_SUMMARY"
     - name: Save PR comparison
       if: github.event_name == 'pull_request' && github.head_ref == 'automated/plugin-catalogue'
@@ -54,6 +58,7 @@ jobs:
         path: |
           outputs/catalogue-pr-review/report.md
           outputs/catalogue-pr-review/report.csv
+          outputs/catalogue-pr-review/index.html
         if-no-files-found: error
     - name: Submit to coveralls
       continue-on-error: true

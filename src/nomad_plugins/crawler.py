@@ -1,11 +1,13 @@
 import asyncio
 import logging
 from collections.abc import Callable
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 
 from nomad_plugins.config import CatalogueConfig, load_catalogue_config
 from nomad_plugins.discovery import discover_code_search_candidates
 from nomad_plugins.enrichment import (
+    EnrichmentClient,
     OasisURLs,
     fetch_nomad_deployment_requirements,
     package_exists_on_pypi,
@@ -33,6 +35,7 @@ from nomad_plugins.transform import (
 )
 
 logger = logging.getLogger(__name__)
+DEFAULT_FETCH_CONCURRENCY = 10
 
 
 @dataclass(frozen=True)
@@ -71,6 +74,7 @@ async def get_plugin(  # noqa: PLR0913
     repository: GitHubRepositoryDetails,
     central_plugins: set[str],
     example_oasis_plugins: set[str],
+    enrichment_client: EnrichmentClient | None = None,
 ) -> Plugin | None:
     """Build one public plugin record from a discovered pyproject."""
     project = await get_toml_project(item, github_client)
@@ -78,7 +82,10 @@ async def get_plugin(  # noqa: PLR0913
         return None
 
     name = project.name
-    on_pypi = await package_exists_on_pypi(name)
+    if enrichment_client is not None:
+        on_pypi = await enrichment_client.package_exists_on_pypi(name)
+    else:
+        on_pypi = await package_exists_on_pypi(name)
     entrypoints = project.entry_points.nomad_plugin if project.entry_points else []
     dependencies = normalize_dependencies(project.all_dependencies or set())
     repository_url = str(item.repository.html_url)
@@ -138,38 +145,59 @@ async def get_plugin(  # noqa: PLR0913
     )
 
 
-async def find_plugins(
+async def find_plugins(  # noqa: PLR0913
     token: str,
     *,
     config: CatalogueConfig | None = None,
     github_client: GitHubClient | None = None,
+    enrichment_client: EnrichmentClient | None = None,
+    max_concurrency: int = DEFAULT_FETCH_CONCURRENCY,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> CrawlResult:
     """Find and retrieve NOMAD plugins with the configured code searches."""
+    if max_concurrency < 1:
+        raise ValueError('max_concurrency must be at least 1.')
+
     catalogue_config = config or load_catalogue_config()
-    if github_client is not None:
+    async with AsyncExitStack() as stack:
+        active_github_client = github_client
+        if active_github_client is None:
+            active_github_client = await stack.enter_async_context(
+                GitHubClient(token, max_concurrency=max_concurrency)
+            )
+        active_enrichment_client = enrichment_client
+        if active_enrichment_client is None:
+            active_enrichment_client = await stack.enter_async_context(
+                EnrichmentClient(pypi_concurrency=max_concurrency)
+            )
         return await _find_plugins(
-            github_client,
+            active_github_client,
             catalogue_config,
+            enrichment_client=active_enrichment_client,
+            max_concurrency=max_concurrency,
             on_progress=on_progress,
         )
 
-    async with GitHubClient(token) as client:
-        return await _find_plugins(
-            client,
-            catalogue_config,
-            on_progress=on_progress,
-        )
 
-
-async def _find_plugins(
+async def _find_plugins(  # noqa: PLR0913
     github_client: GitHubClient,
     config: CatalogueConfig,
     *,
+    enrichment_client: EnrichmentClient | None = None,
+    max_concurrency: int = DEFAULT_FETCH_CONCURRENCY,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> CrawlResult:
-    example_task = fetch_nomad_deployment_requirements(OasisURLs.EXAMPLE.value)
-    central_task = fetch_nomad_deployment_requirements(OasisURLs.CENTRAL.value)
+    if max_concurrency < 1:
+        raise ValueError('max_concurrency must be at least 1.')
+
+    example_task = fetch_nomad_deployment_requirements(
+        OasisURLs.EXAMPLE.value,
+        enrichment_client=enrichment_client,
+    )
+    central_task = fetch_nomad_deployment_requirements(
+        OasisURLs.CENTRAL.value,
+        enrichment_client=enrichment_client,
+    )
     search_task = discover_code_search_candidates(github_client, config)
     example_oasis_plugins, central_plugins, search_data = await asyncio.gather(
         example_task,
@@ -181,21 +209,29 @@ async def _find_plugins(
         {item.repository.full_name for item in search_items},
         key=str.casefold,
     )
+    semaphore = asyncio.Semaphore(max_concurrency)
+
+    async def fetch_repository_bounded(name: str) -> GitHubRepositoryDetails:
+        async with semaphore:
+            return await github_client.fetch_repository(name)
+
     repository_details = await asyncio.gather(
-        *(github_client.fetch_repository(name) for name in repository_names)
+        *(fetch_repository_bounded(name) for name in repository_names)
     )
     repositories = dict(zip(repository_names, repository_details, strict=True))
 
-    tasks = [
-        get_plugin(
-            item=item,
-            github_client=github_client,
-            repository=repositories[item.repository.full_name],
-            central_plugins=central_plugins,
-            example_oasis_plugins=example_oasis_plugins,
-        )
-        for item in search_items
-    ]
+    async def get_plugin_bounded(item: GitHubSearchResultItem) -> Plugin | None:
+        async with semaphore:
+            return await get_plugin(
+                item=item,
+                github_client=github_client,
+                repository=repositories[item.repository.full_name],
+                central_plugins=central_plugins,
+                example_oasis_plugins=example_oasis_plugins,
+                enrichment_client=enrichment_client,
+            )
+
+    tasks = [get_plugin_bounded(item) for item in search_items]
 
     plugins: dict[str, Plugin] = {}
     total = len(tasks)

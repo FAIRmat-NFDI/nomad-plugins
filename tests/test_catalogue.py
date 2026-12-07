@@ -11,7 +11,7 @@ from nomad_plugins.catalogue import (
     CatalogueSourceSummary,
     build_catalogue_snapshot,
 )
-from nomad_plugins.crawler import DeploymentInfo, Plugin, RepositoryStatus
+from nomad_plugins.models import DeploymentInfo, Plugin, RepositoryStatus
 from nomad_plugins.pyproject import PluginEntryPoint
 
 SCHEMA_PATH = Path(__file__).resolve().parents[1] / 'plugin-catalogue.schema.json'

@@ -1,8 +1,10 @@
 import asyncio
 import json
+from contextlib import ExitStack
 from pathlib import Path
 
 import click
+from dotenv import load_dotenv
 
 from nomad_plugins.catalogue import build_catalogue_snapshot, write_catalogue_snapshot
 from nomad_plugins.config import load_catalogue_config
@@ -10,8 +12,13 @@ from nomad_plugins.crawler import find_plugins
 
 
 @click.group()
-def main() -> None:
+@click.pass_context
+def main(ctx: click.Context) -> None:
     """Tools for working with the NOMAD plugin catalogue."""
+    if ctx.invoked_subcommand == 'crawl':
+        env_path = Path('.env')
+        if env_path.exists():
+            load_dotenv(env_path)
 
 
 @main.command()
@@ -38,7 +45,29 @@ def crawl(config_path: Path | None, github_token: str, output: Path) -> None:
     """Crawl plugin metadata and write a catalogue snapshot as JSON."""
     try:
         config = load_catalogue_config(config_path)
-        result = asyncio.run(find_plugins(github_token, config=config))
+        with ExitStack() as stack:
+            progress_bar = None
+            last_completed = 0
+
+            def on_progress(completed: int, total: int) -> None:
+                nonlocal progress_bar, last_completed
+                if progress_bar is None:
+                    progress_bar = stack.enter_context(
+                        click.progressbar(
+                            length=total,
+                            label='Fetching individual plugin data',
+                        )
+                    )
+                progress_bar.update(completed - last_completed)
+                last_completed = completed
+
+            result = asyncio.run(
+                find_plugins(
+                    github_token,
+                    config=config,
+                    on_progress=on_progress,
+                )
+            )
         snapshot = build_catalogue_snapshot(result.plugins)
         write_catalogue_snapshot(snapshot, output)
     except Exception as exc:

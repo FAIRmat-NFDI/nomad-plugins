@@ -17,6 +17,7 @@ class GitHubDiscoveryConfig(BaseModel):
         default=DEFAULT_CODE_SEARCH_REQUEST_DELAY_SECONDS,
         alias='codeSearchRequestDelaySeconds',
         ge=0,
+        allow_inf_nan=False,
     )
 
     @field_validator('code_search_queries', mode='before')

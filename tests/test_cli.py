@@ -1,4 +1,5 @@
 import json
+import os
 from unittest.mock import AsyncMock, patch
 
 from click.testing import CliRunner
@@ -6,8 +7,9 @@ from click.testing import CliRunner
 from nomad_plugins.catalogue import CatalogueSnapshot
 from nomad_plugins.cli import main
 from nomad_plugins.config import PRIMARY_CODE_SEARCH_QUERY
-from nomad_plugins.crawler import CrawlResult, DeploymentInfo, Plugin, RepositoryStatus
+from nomad_plugins.crawler import CrawlResult
 from nomad_plugins.github import GitHubSearchDiagnostics, GitHubSearchIncompleteError
+from nomad_plugins.models import DeploymentInfo, Plugin, RepositoryStatus
 from nomad_plugins.pyproject import PluginEntryPoint
 
 
@@ -269,3 +271,65 @@ def test_crawl_accepts_custom_configuration(tmp_path):
     config = find_plugins.await_args.kwargs['config']
     assert config.github.code_search_queries == [PRIMARY_CODE_SEARCH_QUERY]
     assert config.github.code_search_request_delay_seconds == 0
+
+
+def test_crawl_loads_dotenv_for_github_token(tmp_path, monkeypatch):
+    output = tmp_path / 'plugins.json'
+    (tmp_path / '.env').write_text('GITHUB_TOKEN=dotenv-token\n', encoding='utf-8')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('GITHUB_TOKEN', '')
+    monkeypatch.delenv('GITHUB_TOKEN')
+
+    with patch(
+        'nomad_plugins.cli.find_plugins',
+        new=AsyncMock(return_value=_crawl_result([])),
+    ) as find_plugins:
+        result = CliRunner().invoke(
+            main,
+            ['crawl', '--output', str(output)],
+        )
+
+    assert result.exit_code == 0, result.output
+    assert find_plugins.await_args.args == ('dotenv-token',)
+
+
+def test_queries_does_not_load_dotenv(tmp_path, monkeypatch):
+    (tmp_path / '.env').write_text('GITHUB_TOKEN=dotenv-token\n', encoding='utf-8')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('GITHUB_TOKEN', '')
+    monkeypatch.delenv('GITHUB_TOKEN')
+
+    with patch('nomad_plugins.cli.load_dotenv') as mock_load_dotenv:
+        result = CliRunner().invoke(main, ['queries'])
+
+    assert result.exit_code == 0, result.output
+    mock_load_dotenv.assert_not_called()
+    assert 'GITHUB_TOKEN' not in os.environ
+
+
+def test_crawl_wires_progress_callback(tmp_path):
+    output = tmp_path / 'plugins.json'
+    plugins = [_plugin('alpha-plugin'), _plugin('zeta-plugin')]
+
+    async def fake_find_plugins(token, *, config, on_progress=None):
+        assert token == 'github-token'
+        assert config is not None
+        assert on_progress is not None
+        on_progress(1, 2)
+        on_progress(2, 2)
+        return _crawl_result(plugins)
+
+    with patch('nomad_plugins.cli.find_plugins', new=fake_find_plugins):
+        result = CliRunner().invoke(
+            main,
+            [
+                'crawl',
+                '--github-token',
+                'github-token',
+                '--output',
+                str(output),
+            ],
+        )
+
+    assert result.exit_code == 0, result.output
+    assert 'Wrote 2 plugins to' in result.output

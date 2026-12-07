@@ -1,4 +1,5 @@
 import asyncio
+import math
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -6,9 +7,12 @@ import pytest
 
 from nomad_plugins.github import (
     GITHUB_CODE_SEARCH_LIMIT,
+    MAX_RATE_LIMIT_RETRY_DELAY,
+    MAX_RETRY_DELAY,
     GitHubAuthenticationError,
     GitHubClient,
     GitHubError,
+    GitHubSearchDiagnostics,
     GitHubSearchIncompleteError,
 )
 
@@ -328,3 +332,233 @@ def test_repository_status_and_fork_lineage_are_parsed():
     assert repository.default_branch == 'main'
     assert str(repository.parent.html_url) == 'https://github.com/upstream/parent'
     assert str(repository.source.html_url) == 'https://github.com/upstream/source'
+
+
+def test_rate_limit_reset_within_window_sleeps_delta_and_retries():
+    now = 1_700_000_000.0
+    reset_delta = 12.5
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(
+                403,
+                request=request,
+                headers={
+                    'X-RateLimit-Remaining': '0',
+                    'X-RateLimit-Reset': str(now + reset_delta),
+                },
+                json={'message': 'API rate limit exceeded'},
+            )
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                'total_count': 0,
+                'incomplete_results': False,
+                'items': [],
+            },
+        )
+
+    async def run_search():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            async with GitHubClient(
+                'secret',
+                client=http,
+                request_retries=1,
+            ) as client:
+                return await client.search_code('query')
+
+    with (
+        patch('nomad_plugins.github.time.time', return_value=now),
+        patch('nomad_plugins.github.asyncio.sleep', new=AsyncMock()) as sleep,
+    ):
+        result = asyncio.run(run_search())
+
+    assert result.items == []
+    assert attempts == 2  # noqa: PLR2004
+    sleep.assert_awaited_once_with(reset_delta)
+
+
+def test_rate_limit_reset_beyond_window_fails_fast_without_sleeping():
+    now = 1_700_000_000.0
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(
+            403,
+            request=request,
+            headers={
+                'X-RateLimit-Remaining': '0',
+                'X-RateLimit-Reset': str(now + MAX_RATE_LIMIT_RETRY_DELAY + 30.0),
+            },
+            json={'message': 'API rate limit exceeded'},
+        )
+
+    async def run_search():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            async with GitHubClient(
+                'secret',
+                client=http,
+                request_retries=2,
+            ) as client:
+                return await client.search_code('query')
+
+    with (
+        patch('nomad_plugins.github.time.time', return_value=now),
+        patch('nomad_plugins.github.asyncio.sleep', new=AsyncMock()) as sleep,
+    ):
+        with pytest.raises(
+            GitHubError,
+            match='HTTP 403.*rate limit reset exceeds',
+        ):
+            asyncio.run(run_search())
+
+    assert attempts == 1
+    sleep.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ('status_code', 'retry_after', 'expected_delay'),
+    [
+        (429, '4.5', 4.5),
+        (429, '120', MAX_RATE_LIMIT_RETRY_DELAY),
+        (503, '120', MAX_RETRY_DELAY),
+        (429, 'not-a-number', 0.5),
+        (429, '-5', 0.5),
+        (429, 'nan', 0.5),
+        (429, 'inf', 0.5),
+    ],
+)
+def test_retry_after_header_handling(
+    status_code: int,
+    retry_after: str,
+    expected_delay: float,
+):
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(
+                status_code,
+                request=request,
+                headers={'Retry-After': retry_after},
+                json={'message': 'busy'},
+            )
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                'total_count': 0,
+                'incomplete_results': False,
+                'items': [],
+            },
+        )
+
+    async def run_search():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            async with GitHubClient(
+                'secret',
+                client=http,
+                request_retries=1,
+                retry_backoff=0.5,
+            ) as client:
+                return await client.search_code('query')
+
+    with patch('nomad_plugins.github.asyncio.sleep', new=AsyncMock()) as sleep:
+        asyncio.run(run_search())
+
+    assert attempts == 2  # noqa: PLR2004
+    sleep.assert_awaited_once_with(expected_delay)
+
+
+@pytest.mark.parametrize('delay', [math.nan, math.inf, -math.inf])
+def test_search_code_rejects_non_finite_request_delay(delay: float):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, request=request, json={})
+
+    async def run_search():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            async with GitHubClient('secret', client=http) as client:
+                return await client.search_code('query', request_delay_seconds=delay)
+
+    with pytest.raises(ValueError, match='finite non-negative'):
+        asyncio.run(run_search())
+
+
+def test_search_incomplete_error_formats_search_type_and_result_limit_dynamically():
+    diagnostics = GitHubSearchDiagnostics(
+        query='topic:nomad-plugin',
+        total_count=150,
+        fetched_count=100,
+        page_count=1,
+        incomplete_results=False,
+        result_limit_reached=True,
+        search_type='repository',
+        result_limit=120,
+    )
+
+    error = GitHubSearchIncompleteError(diagnostics)
+
+    assert str(error) == (
+        "GitHub repository search is incomplete for query 'topic:nomad-plugin': "
+        "total_count exceeds GitHub's 120-result search window; "
+        'fetched 100 of 150 reported results.'
+    )
+
+
+def test_github_client_enforces_max_concurrency():
+    max_concurrency = 2
+    in_flight = 0
+    peak_in_flight = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal in_flight, peak_in_flight
+        in_flight += 1
+        peak_in_flight = max(peak_in_flight, in_flight)
+        try:
+            await asyncio.sleep(0.02)
+            if request.url.path.startswith('/repos/'):
+                return httpx.Response(
+                    200,
+                    request=request,
+                    json={
+                        'owner': {'login': 'example', 'type': 'Organization'},
+                        'archived': False,
+                        'fork': False,
+                        'stargazers_count': 1,
+                    },
+                )
+            return httpx.Response(200, request=request, text='[project]\nname = "a"\n')
+        finally:
+            in_flight -= 1
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            async with GitHubClient(
+                'secret',
+                client=http,
+                max_concurrency=max_concurrency,
+            ) as client:
+                await asyncio.gather(
+                    *(client.fetch_repository(f'example/repo-{i}') for i in range(4)),
+                    *(
+                        client.fetch_text(f'https://api.github.test/contents/{i}')
+                        for i in range(4)
+                    ),
+                )
+
+    asyncio.run(run())
+
+    assert peak_in_flight == max_concurrency
+
+
+def test_github_client_rejects_invalid_max_concurrency():
+    with pytest.raises(ValueError, match='max_concurrency'):
+        GitHubClient('secret', max_concurrency=0)

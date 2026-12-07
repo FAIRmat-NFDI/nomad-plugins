@@ -1,4 +1,5 @@
 import json
+import math
 
 import pytest
 from pydantic import ValidationError
@@ -6,6 +7,8 @@ from pydantic import ValidationError
 from nomad_plugins.config import (
     DEFAULT_CODE_SEARCH_REQUEST_DELAY_SECONDS,
     PRIMARY_CODE_SEARCH_QUERY,
+    CatalogueConfig,
+    GitHubDiscoveryConfig,
     load_catalogue_config,
 )
 
@@ -106,6 +109,32 @@ def test_non_numeric_search_delay_is_rejected(tmp_path, delay):
                 }
             }
         ),
+        encoding='utf-8',
+    )
+
+    with pytest.raises(ValidationError):
+        load_catalogue_config(path)
+
+
+@pytest.mark.parametrize('delay', [math.nan, math.inf, -math.inf])
+def test_non_finite_search_delay_is_rejected(delay: float):
+    with pytest.raises(ValidationError):
+        CatalogueConfig(
+            github=GitHubDiscoveryConfig(
+                code_search_queries=[PRIMARY_CODE_SEARCH_QUERY],
+                code_search_request_delay_seconds=delay,
+            )
+        )
+
+
+@pytest.mark.parametrize('raw_delay', ['NaN', 'Infinity', '-Infinity'])
+def test_non_finite_json_search_delay_is_rejected(tmp_path, raw_delay: str):
+    path = tmp_path / 'config.json'
+    path.write_text(
+        '{"github": {'
+        f'"codeSearchQueries": ["{PRIMARY_CODE_SEARCH_QUERY}"], '
+        f'"codeSearchRequestDelaySeconds": {raw_delay}'
+        '}}',
         encoding='utf-8',
     )
 

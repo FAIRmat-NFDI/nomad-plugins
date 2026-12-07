@@ -1,13 +1,12 @@
 import json
-import os
-import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from nomad_plugins.crawler import Plugin
+from nomad_plugins.files import atomic_text_output
+from nomad_plugins.models import Plugin
 from nomad_plugins.transform import ProjectKind
 
 # Schema versioning is independent of the package version.
@@ -118,35 +117,15 @@ def serialize_catalogue_snapshot(snapshot: CatalogueSnapshot) -> str:
 
 def write_catalogue_snapshot(snapshot: CatalogueSnapshot, output: Path) -> None:
     content = serialize_catalogue_snapshot(snapshot)
-    output.parent.mkdir(parents=True, exist_ok=True)
-
-    temporary_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            'w',
-            encoding='utf-8',
-            dir=output.parent,
-            prefix=f'.{output.name}.',
-            suffix='.tmp',
-            delete=False,
-        ) as temporary_file:
-            temporary_path = Path(temporary_file.name)
-            temporary_file.write(content)
-            temporary_file.flush()
-            os.fsync(temporary_file.fileno())
-        os.replace(temporary_path, output)
-    except Exception:
-        if temporary_path:
-            temporary_path.unlink(missing_ok=True)
-        raise
+    with atomic_text_output(output) as stream:
+        stream.write(content)
 
 
 def write_catalogue_schema(output: Path = DEFAULT_SCHEMA_PATH) -> None:
     schema = CatalogueSnapshot.model_json_schema()
-    output.write_text(
-        json.dumps(schema, ensure_ascii=False, indent=2, sort_keys=True) + '\n',
-        encoding='utf-8',
-    )
+    content = json.dumps(schema, ensure_ascii=False, indent=2, sort_keys=True) + '\n'
+    with atomic_text_output(output) as stream:
+        stream.write(content)
 
 
 def _plugin_sort_key(plugin: Plugin) -> tuple[str, str]:

@@ -1,45 +1,31 @@
 import asyncio
+import logging
+from collections.abc import Callable
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
-from datetime import datetime
-from enum import Enum
-from pathlib import Path
-from typing import Any, Literal
-
-import click
-import httpx
-from dotenv import load_dotenv
-from pydantic import (
-    BaseModel,
-    ConfigDict,
-    Field,
-    HttpUrl,
-    SerializationInfo,
-    SerializerFunctionWrapHandler,
-    model_serializer,
-)
-from pydantic.json_schema import SkipJsonSchema
 
 from nomad_plugins.config import CatalogueConfig, load_catalogue_config
+from nomad_plugins.discovery import discover_code_search_candidates
+from nomad_plugins.enrichment import (
+    EnrichmentClient,
+    OasisURLs,
+    fetch_nomad_deployment_requirements,
+    package_exists_on_pypi,
+)
 from nomad_plugins.github import (
     GitHubClient,
-    GitHubError,
     GitHubRepositoryDetails,
     GitHubSearchDiagnostics,
-    GitHubSearchIncompleteError,
     GitHubSearchResultItem,
 )
+from nomad_plugins.models import DeploymentInfo, Plugin, RepositoryStatus
 from nomad_plugins.pyproject import (
-    Author,
-    PluginEntryPoint,
     PyProjectError,
     PyProjectTOML,
     parse_pyproject,
-    parse_requirement_name,
     project_path_from_pyproject_path,
 )
 from nomad_plugins.transform import (
-    PluginType,
-    ProjectKind,
     classify_project,
     derive_plugin_types,
     is_registry_visible,
@@ -48,83 +34,8 @@ from nomad_plugins.transform import (
     stable_plugin_id,
 )
 
-# Load .env file if it exists
-env_path = Path('.env')
-if env_path.exists():
-    load_dotenv(env_path)
-
-
-class RepositoryStatus(BaseModel):
-    model_config = ConfigDict(populate_by_name=True)
-
-    archived: bool
-    fork: bool
-    stars: int
-    created_at: datetime | None = Field(default=None, alias='createdAt')
-    last_pushed_at: datetime | None = Field(default=None, alias='lastPushedAt')
-    default_branch: str | None = Field(default=None, alias='defaultBranch')
-    parent_repository_url: HttpUrl | None = Field(
-        default=None,
-        alias='parentRepositoryUrl',
-    )
-    source_repository_url: HttpUrl | None = Field(
-        default=None,
-        alias='sourceRepositoryUrl',
-    )
-
-
-class DeploymentInfo(BaseModel):
-    model_config = ConfigDict(populate_by_name=True)
-
-    on_central: bool = Field(alias='onCentral')
-    on_example_oasis: bool = Field(alias='onExampleOasis')
-
-
-class Plugin(BaseModel):
-    model_config = ConfigDict(populate_by_name=True)
-
-    id: str
-    name: str
-    description: str = ''
-    repository_url: HttpUrl = Field(alias='repositoryUrl')
-    documentation_url: HttpUrl | None = Field(default=None, alias='documentationUrl')
-    pypi_url: HttpUrl | None = Field(default=None, alias='pypiUrl')
-    owner: str
-    owner_type: str | None = Field(default=None, alias='ownerType')
-    entrypoints: list[PluginEntryPoint] = Field(default_factory=list)
-    plugin_types: list[PluginType] | None = Field(default=None, alias='pluginTypes')
-    dependencies: list[str] = Field(default_factory=list)
-    status: RepositoryStatus
-    deployment: DeploymentInfo
-    project_kind: ProjectKind = Field(alias='projectKind')
-    registry_visible: bool = Field(alias='registryVisible')
-    metadata_source: Literal['pyproject.toml'] = Field(alias='metadataSource')
-    discovery_warnings: list[str] = Field(
-        default_factory=list,
-        alias='discoveryWarnings',
-    )
-    project_path: SkipJsonSchema[str | None] = Field(default=None, exclude=True)
-    declared_repository_url: SkipJsonSchema[HttpUrl | None] = Field(
-        default=None,
-        exclude=True,
-    )
-    homepage_url: SkipJsonSchema[HttpUrl | None] = Field(default=None, exclude=True)
-    issues_url: SkipJsonSchema[HttpUrl | None] = Field(default=None, exclude=True)
-    authors: SkipJsonSchema[list[Author]] = Field(default_factory=list, exclude=True)
-    maintainers: SkipJsonSchema[list[Author]] = Field(
-        default_factory=list, exclude=True
-    )
-
-    @model_serializer(mode='wrap')
-    def serialize_model(
-        self,
-        handler: SerializerFunctionWrapHandler,
-        info: SerializationInfo,
-    ) -> dict[str, Any]:
-        data = handler(self)
-        if self.plugin_types is None:
-            data['pluginTypes' if info.by_alias else 'plugin_types'] = None
-        return data
+logger = logging.getLogger(__name__)
+DEFAULT_FETCH_CONCURRENCY = 10
 
 
 @dataclass(frozen=True)
@@ -132,39 +43,6 @@ class CrawlResult:
     plugins: list[Plugin]
     search_diagnostics: list[GitHubSearchDiagnostics]
     unique_candidate_count: int
-
-
-class OasisURLs(Enum):
-    CENTRAL = (
-        'https://gitlab.mpcdf.mpg.de/nomad-lab/nomad-distro/-/raw/main/requirements.txt'
-    )
-    EXAMPLE = (
-        'https://gitlab.mpcdf.mpg.de/nomad-lab/nomad-distro/-/raw/'
-        'test-oasis/requirements.txt'
-    )
-
-
-# The following repositories are not actual plugins.
-EXCLUDED_REPOS = {
-    'nomad-coe/nomad',
-    'FAIRmat-NFDI/cookiecutter-nomad-plugin',
-    'FAIRmat-NFDI/pynxtools-plugin-template',
-}
-
-
-async def fetch_nomad_deployment_requirements(
-    requirements_url: str,
-) -> set[str]:
-    """Fetch package names from a NOMAD deployment requirements file."""
-    response = await fetch_page_async(requirements_url)
-    if response:
-        return {
-            dependency_name
-            for line in response.text.splitlines()[2:]
-            if line.strip() and not line.lstrip().startswith('#')
-            if (dependency_name := parse_requirement_name(line)) is not None
-        }
-    return set()
 
 
 async def get_toml_project(
@@ -181,19 +59,12 @@ async def get_toml_project(
     try:
         return parse_pyproject(content, pyproject_path=search_result.path)
     except PyProjectError as exc:
-        click.echo(f'Failed to parse pyproject.toml from {search_result.url}: {exc}')
+        logger.warning(
+            'Failed to parse pyproject.toml from %s: %s',
+            search_result.url,
+            exc,
+        )
         return None
-
-
-async def package_exists_on_pypi(package_name: str) -> bool:
-    """Return whether PyPI currently has a project with this name."""
-    async with httpx.AsyncClient() as client:
-        try:
-            url = f'https://pypi.org/pypi/{package_name}/json'
-            response = await client.head(url)
-            return response.status_code == 200  # noqa: PLR2004
-        except httpx.RequestError:
-            return False
 
 
 async def get_plugin(  # noqa: PLR0913
@@ -203,6 +74,7 @@ async def get_plugin(  # noqa: PLR0913
     repository: GitHubRepositoryDetails,
     central_plugins: set[str],
     example_oasis_plugins: set[str],
+    enrichment_client: EnrichmentClient | None = None,
 ) -> Plugin | None:
     """Build one public plugin record from a discovered pyproject."""
     project = await get_toml_project(item, github_client)
@@ -210,7 +82,10 @@ async def get_plugin(  # noqa: PLR0913
         return None
 
     name = project.name
-    on_pypi = await package_exists_on_pypi(name)
+    if enrichment_client is not None:
+        on_pypi = await enrichment_client.package_exists_on_pypi(name)
+    else:
+        on_pypi = await package_exists_on_pypi(name)
     entrypoints = project.entry_points.nomad_plugin if project.entry_points else []
     dependencies = normalize_dependencies(project.all_dependencies or set())
     repository_url = str(item.repository.html_url)
@@ -270,84 +145,59 @@ async def get_plugin(  # noqa: PLR0913
     )
 
 
-async def fetch_page_async(
-    url: str,
-    *,
-    headers: dict | None = None,
-    params: dict | None = None,
-) -> httpx.Response | None:
-    """Fetch a non-GitHub page used by the current enrichment logic."""
-    async with httpx.AsyncClient() as client:
-        try:
-            response = await client.get(url, headers=headers, params=params)
-            response.raise_for_status()
-            return response
-        except (httpx.HTTPStatusError, httpx.RequestError):
-            return None
-
-
-async def find_plugins(
+async def find_plugins(  # noqa: PLR0913
     token: str,
     *,
     config: CatalogueConfig | None = None,
     github_client: GitHubClient | None = None,
+    enrichment_client: EnrichmentClient | None = None,
+    max_concurrency: int = DEFAULT_FETCH_CONCURRENCY,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> CrawlResult:
     """Find and retrieve NOMAD plugins with the configured code searches."""
+    if max_concurrency < 1:
+        raise ValueError('max_concurrency must be at least 1.')
+
     catalogue_config = config or load_catalogue_config()
-    if github_client is not None:
-        return await _find_plugins(github_client, catalogue_config)
-
-    async with GitHubClient(token) as client:
-        return await _find_plugins(client, catalogue_config)
-
-
-async def discover_code_search_candidates(
-    github_client: GitHubClient,
-    config: CatalogueConfig,
-) -> tuple[list[GitHubSearchResultItem], list[GitHubSearchDiagnostics]]:
-    candidates: dict[tuple[str, str], GitHubSearchResultItem] = {}
-    diagnostics: list[GitHubSearchDiagnostics] = []
-    excluded_repositories = {repository.casefold() for repository in EXCLUDED_REPOS}
-
-    for query in config.github.code_search_queries:
-        try:
-            result = await github_client.search_code(
-                query,
-                request_delay_seconds=config.github.code_search_request_delay_seconds,
+    async with AsyncExitStack() as stack:
+        active_github_client = github_client
+        if active_github_client is None:
+            active_github_client = await stack.enter_async_context(
+                GitHubClient(token, max_concurrency=max_concurrency)
             )
-        except GitHubSearchIncompleteError:
-            raise
-        except GitHubError as exc:
-            raise GitHubError(
-                f'GitHub code search failed for query {query!r}: {exc}'
-            ) from exc
-        diagnostics.append(result.diagnostics)
-        for item in result.items:
-            if item.repository.full_name.casefold() in excluded_repositories:
-                continue
-            try:
-                key = code_search_candidate_key(item)
-            except PyProjectError:
-                continue
-            candidates.setdefault(key, item)
-
-    return (
-        [candidates[key] for key in sorted(candidates)],
-        diagnostics,
-    )
+        active_enrichment_client = enrichment_client
+        if active_enrichment_client is None:
+            active_enrichment_client = await stack.enter_async_context(
+                EnrichmentClient(pypi_concurrency=max_concurrency)
+            )
+        return await _find_plugins(
+            active_github_client,
+            catalogue_config,
+            enrichment_client=active_enrichment_client,
+            max_concurrency=max_concurrency,
+            on_progress=on_progress,
+        )
 
 
-def code_search_candidate_key(item: GitHubSearchResultItem) -> tuple[str, str]:
-    project_path = project_path_from_pyproject_path(item.path)
-    return (item.repository.full_name.casefold(), project_path or '')
-
-
-async def _find_plugins(
+async def _find_plugins(  # noqa: PLR0913
     github_client: GitHubClient,
     config: CatalogueConfig,
+    *,
+    enrichment_client: EnrichmentClient | None = None,
+    max_concurrency: int = DEFAULT_FETCH_CONCURRENCY,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> CrawlResult:
-    example_task = fetch_nomad_deployment_requirements(OasisURLs.EXAMPLE.value)
-    central_task = fetch_nomad_deployment_requirements(OasisURLs.CENTRAL.value)
+    if max_concurrency < 1:
+        raise ValueError('max_concurrency must be at least 1.')
+
+    example_task = fetch_nomad_deployment_requirements(
+        OasisURLs.EXAMPLE.value,
+        enrichment_client=enrichment_client,
+    )
+    central_task = fetch_nomad_deployment_requirements(
+        OasisURLs.CENTRAL.value,
+        enrichment_client=enrichment_client,
+    )
     search_task = discover_code_search_candidates(github_client, config)
     example_oasis_plugins, central_plugins, search_data = await asyncio.gather(
         example_task,
@@ -359,32 +209,38 @@ async def _find_plugins(
         {item.repository.full_name for item in search_items},
         key=str.casefold,
     )
+    semaphore = asyncio.Semaphore(max_concurrency)
+
+    async def fetch_repository_bounded(name: str) -> GitHubRepositoryDetails:
+        async with semaphore:
+            return await github_client.fetch_repository(name)
+
     repository_details = await asyncio.gather(
-        *(github_client.fetch_repository(name) for name in repository_names)
+        *(fetch_repository_bounded(name) for name in repository_names)
     )
     repositories = dict(zip(repository_names, repository_details, strict=True))
 
-    tasks = [
-        get_plugin(
-            item=item,
-            github_client=github_client,
-            repository=repositories[item.repository.full_name],
-            central_plugins=central_plugins,
-            example_oasis_plugins=example_oasis_plugins,
-        )
-        for item in search_items
-    ]
+    async def get_plugin_bounded(item: GitHubSearchResultItem) -> Plugin | None:
+        async with semaphore:
+            return await get_plugin(
+                item=item,
+                github_client=github_client,
+                repository=repositories[item.repository.full_name],
+                central_plugins=central_plugins,
+                example_oasis_plugins=example_oasis_plugins,
+                enrichment_client=enrichment_client,
+            )
+
+    tasks = [get_plugin_bounded(item) for item in search_items]
 
     plugins: dict[str, Plugin] = {}
-    with click.progressbar(
-        length=len(tasks),
-        label='Fetching individual plugin data',
-    ) as bar:
-        for future in asyncio.as_completed(tasks):
-            plugin = await future
-            if plugin:
-                plugins[plugin.id] = plugin
-            bar.update(1)
+    total = len(tasks)
+    for completed, future in enumerate(asyncio.as_completed(tasks), start=1):
+        plugin = await future
+        if plugin:
+            plugins[plugin.id] = plugin
+        if on_progress is not None:
+            on_progress(completed, total)
 
     return CrawlResult(
         plugins=[plugins[plugin_id] for plugin_id in sorted(plugins)],

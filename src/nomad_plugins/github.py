@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import math
+import time
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from pydantic import BaseModel, Field, HttpUrl, ValidationError
@@ -13,10 +14,12 @@ GITHUB_API_BASE_URL = 'https://api.github.com'
 GITHUB_API_VERSION = '2022-11-28'
 GITHUB_CODE_SEARCH_LIMIT = 1000
 DEFAULT_PER_PAGE = 100
+DEFAULT_MAX_CONCURRENCY = 10
 DEFAULT_REQUEST_RETRIES = 2
 DEFAULT_REQUEST_TIMEOUT = 30.0
 DEFAULT_RETRY_BACKOFF = 0.25
 MAX_RETRY_DELAY = 30.0
+MAX_RATE_LIMIT_RETRY_DELAY = 65.0
 RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
 
@@ -29,7 +32,7 @@ class GitHubAuthenticationError(GitHubError):
 
 
 class GitHubSearchIncompleteError(GitHubError):
-    """Raised when GitHub cannot provide a complete code-search result."""
+    """Raised when GitHub cannot provide a complete search result."""
 
     def __init__(self, diagnostics: GitHubSearchDiagnostics) -> None:
         self.diagnostics = diagnostics
@@ -38,12 +41,12 @@ class GitHubSearchIncompleteError(GitHubError):
             reasons.append('GitHub reported incomplete_results=true')
         if diagnostics.result_limit_reached:
             reasons.append(
-                f"total_count exceeds GitHub's {GITHUB_CODE_SEARCH_LIMIT}-result "
+                f"total_count exceeds GitHub's {diagnostics.result_limit}-result "
                 'search window'
             )
         if diagnostics.fetched_count < min(
             diagnostics.total_count,
-            GITHUB_CODE_SEARCH_LIMIT,
+            diagnostics.result_limit,
         ):
             reasons.append(
                 f'fetched {diagnostics.fetched_count} of '
@@ -51,7 +54,7 @@ class GitHubSearchIncompleteError(GitHubError):
             )
         reason = '; '.join(reasons) or 'search completeness could not be verified'
         super().__init__(
-            f'GitHub code search is incomplete for query '
+            f'GitHub {diagnostics.search_type} search is incomplete for query '
             f'{diagnostics.query!r}: {reason}.'
         )
 
@@ -102,6 +105,8 @@ class GitHubSearchDiagnostics:
     page_count: int
     incomplete_results: bool
     result_limit_reached: bool
+    search_type: Literal['code', 'repository'] = 'code'
+    result_limit: int = GITHUB_CODE_SEARCH_LIMIT
 
 
 @dataclass(frozen=True)
@@ -119,17 +124,22 @@ class GitHubClient:
         request_retries: int = DEFAULT_REQUEST_RETRIES,
         request_timeout: float = DEFAULT_REQUEST_TIMEOUT,
         retry_backoff: float = DEFAULT_RETRY_BACKOFF,
+        max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
         base_url: str = GITHUB_API_BASE_URL,
     ) -> None:
         if not token.strip():
             raise ValueError('A non-empty GitHub token is required.')
+        if max_concurrency < 1:
+            raise ValueError('GitHub max_concurrency must be at least 1.')
         self.token = token
         self.request_retries = request_retries
         self.request_timeout = request_timeout
         self.retry_backoff = retry_backoff
+        self.max_concurrency = max_concurrency
         self.base_url = base_url.rstrip('/')
         self._client = client
         self._owns_client = client is None
+        self._request_semaphore = asyncio.Semaphore(max_concurrency)
         self._code_search_request_made = False
 
     async def __aenter__(self) -> GitHubClient:
@@ -151,8 +161,10 @@ class GitHubClient:
     ) -> GitHubSearchResult:
         if per_page < 1 or per_page > 100:  # noqa: PLR2004
             raise ValueError('GitHub search per_page must be between 1 and 100.')
-        if request_delay_seconds < 0:
-            raise ValueError('GitHub search request delay must be non-negative.')
+        if not math.isfinite(request_delay_seconds) or request_delay_seconds < 0:
+            raise ValueError(
+                'GitHub search request delay must be a finite non-negative number.'
+            )
 
         items: list[GitHubSearchResultItem] = []
         total_count = 0
@@ -250,20 +262,21 @@ class GitHubClient:
 
         for attempt in range(self.request_retries + 1):
             try:
-                response = await self._client.request(
-                    method,
-                    url,
-                    headers=request_headers,
-                    timeout=self.request_timeout,
-                    **kwargs,
-                )
+                async with self._request_semaphore:
+                    response = await self._client.request(
+                        method,
+                        url,
+                        headers=request_headers,
+                        timeout=self.request_timeout,
+                        **kwargs,
+                    )
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 if attempt >= self.request_retries:
                     raise GitHubError(
                         f'GitHub API request failed after '
                         f'{self.request_retries + 1} attempts: {exc}'
                     ) from exc
-                await self._wait_before_retry(attempt)
+                await asyncio.sleep(self._backoff_delay(attempt))
                 continue
 
             if response.status_code == httpx.codes.UNAUTHORIZED:
@@ -275,7 +288,16 @@ class GitHubClient:
                 return response
 
             if self._is_retryable(response) and attempt < self.request_retries:
-                await self._wait_before_retry(attempt, response)
+                retry_delay = self._compute_retry_delay(attempt, response)
+                if retry_delay is None:
+                    detail = self._response_error_detail(response)
+                    raise GitHubError(
+                        f'GitHub API request failed with HTTP {response.status_code}'
+                        f'{detail}: rate limit reset exceeds the '
+                        f'{MAX_RATE_LIMIT_RETRY_DELAY:g}s retry window: '
+                        f'{method} {url}'
+                    )
+                await asyncio.sleep(retry_delay)
                 continue
 
             detail = self._response_error_detail(response)
@@ -294,19 +316,55 @@ class GitHubClient:
             or 'Retry-After' in response.headers
         )
 
-    async def _wait_before_retry(
+    def _compute_retry_delay(
         self,
         attempt: int,
-        response: httpx.Response | None = None,
-    ) -> None:
-        retry_after = response.headers.get('Retry-After') if response else None
+        response: httpx.Response,
+    ) -> float | None:
+        retry_after = self._parse_retry_after(response.headers.get('Retry-After'))
+        if retry_after is not None:
+            max_delay = (
+                MAX_RATE_LIMIT_RETRY_DELAY
+                if response.status_code
+                in {httpx.codes.FORBIDDEN, httpx.codes.TOO_MANY_REQUESTS}
+                else MAX_RETRY_DELAY
+            )
+            return min(retry_after, max_delay)
+
+        if (
+            response.headers.get('X-RateLimit-Remaining') == '0'
+            and 'X-RateLimit-Reset' in response.headers
+        ):
+            reset_ts = self._parse_finite_float(
+                response.headers.get('X-RateLimit-Reset')
+            )
+            if reset_ts is not None:
+                reset_delay = max(0.0, reset_ts - time.time())
+                if reset_delay > MAX_RATE_LIMIT_RETRY_DELAY:
+                    return None
+                return reset_delay
+
+        return self._backoff_delay(attempt)
+
+    def _backoff_delay(self, attempt: int) -> float:
+        return min(self.retry_backoff * (2**attempt), MAX_RETRY_DELAY)
+
+    @staticmethod
+    def _parse_finite_float(value: str | None) -> float | None:
+        if value is None:
+            return None
         try:
-            delay = float(retry_after) if retry_after is not None else None
+            parsed = float(value)
         except ValueError:
-            delay = None
-        if delay is None:
-            delay = self.retry_backoff * (2**attempt)
-        await asyncio.sleep(min(delay, MAX_RETRY_DELAY))
+            return None
+        return parsed if math.isfinite(parsed) else None
+
+    @classmethod
+    def _parse_retry_after(cls, value: str | None) -> float | None:
+        parsed = cls._parse_finite_float(value)
+        if parsed is None or parsed < 0:
+            return None
+        return parsed
 
     @staticmethod
     def _validate_response(model: type[BaseModel], response: httpx.Response) -> Any:
